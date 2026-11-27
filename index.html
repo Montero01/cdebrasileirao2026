@@ -99,7 +99,13 @@
         .grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
         .lineup-card { background: var(--bg-primary); border-radius: var(--radius); border: 1px solid var(--border-color); padding: 16px; }
         .lineup-card .card-header { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--border-color); padding-bottom: 10px; }
-        .lineup-card .card-header img { width: 40px; height: 40px; object-fit: contain; }
+        .lineup-card .card-header img { 
+            width: 40px; 
+            height: 40px; 
+            object-fit: contain; 
+            border-radius: 50%; 
+            background: rgba(255, 255, 255, 0.05); 
+        }
         .lineup-card .card-header h3 { font-size: 15px; color: var(--gold-light); }
         .player-tag { display: inline-block; font-size: 12px; background: var(--bg-secondary); padding: 4px 10px; border-radius: 14px; margin: 0 4px 4px 0; border: 1px solid var(--border-color); }
         .player-tag.captain { border-color: var(--gold); color: var(--gold-light); font-weight: bold; }
@@ -133,7 +139,25 @@
         .score-control button:hover { background: var(--gold-dark); color: var(--bg-primary); }
         .score-control .score-val { font-size: 24px; font-weight: 700; color: var(--gold-light); min-width: 30px; }
         
-        .player-card-row { display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 6px; align-items: center; padding: 8px; border-radius: var(--radius-sm); background: var(--bg-primary); margin-bottom: 6px; }
+        /* Cartões por jogador: nome + amarelos + vermelhos */
+        .player-card-row { 
+            display: grid; 
+            grid-template-columns: 1fr auto auto; 
+            gap: 12px; 
+            align-items: center; 
+            padding: 8px; 
+            border-radius: var(--radius-sm); 
+            background: var(--bg-primary); 
+            margin-bottom: 6px; 
+        }
+        .player-card-row.header-row { 
+            background: transparent; 
+            border-bottom: 1px solid var(--border-color); 
+            font-size: 11px; 
+            color: var(--text-muted); 
+            font-weight: 600; 
+            text-transform: uppercase;
+        }
         .player-card-row .pname { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .card-ctrl { display: flex; align-items: center; gap: 6px; justify-content: center; }
         .card-ctrl button { width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--border-color); background: var(--bg-secondary); color: var(--text-primary); cursor: pointer; }
@@ -146,7 +170,7 @@
             .header-right { justify-content: center; width: 100%; }
             .tab-btn { padding: 6px 10px; font-size: 12px; }
             .modal-scores { grid-template-columns: 1fr; }
-            .player-card-row { grid-template-columns: 1fr 1fr 1fr; font-size: 12px; }
+            .player-card-row { gap: 6px; font-size: 12px; }
         }
     </style>
 </head>
@@ -209,9 +233,15 @@
                 <div class="content-box">
                     <h2>📜 Regras do Campeonato</h2>
                     <p><strong>1. Pontuação:</strong> Cada time recebe notas de 0 a 3 em três critérios (Assiduidade, Performance, Segurança) por rodada ou fase.</p>
-                    <p><strong>2. Cartões Amarelos:</strong> Servem como indicador visual de advertência para os jogadores, mas não descontam pontos diretamente.</p>
+                    <p><strong>2. Cartões:</strong> Cada jogador pode receber cartões amarelos 🟨 e vermelhos 🟥. Os cartões <strong>não descontam pontos</strong>, mas são usados como critério de desempate.</p>
                     <p><strong>3. Classificação:</strong> O time com a maior soma de pontos na competição vence.</p>
-                    <p><strong>4. Desempate:</strong> Em caso de empate, o time com o nome em ordem alfabética fica à frente.</p>
+                    <p><strong>4. Critérios de desempate (nesta ordem):</strong></p>
+                    <ol style="margin-left: 22px; color: var(--text-secondary); line-height: 1.8;">
+                        <li>Maior número de pontos totais;</li>
+                        <li>Menor número de cartões vermelhos 🟥;</li>
+                        <li>Menor número de cartões amarelos 🟨;</li>
+                        <li>Ordem alfabética do nome do time.</li>
+                    </ol>
                 </div>
             </section>
 
@@ -268,7 +298,7 @@
                     </div>
                 </div>
             </div>
-            <h3 style="font-size: 14px; margin-bottom: 10px; color: var(--text-secondary);">🟨 Cartões Amarelos (Indicador)</h3>
+            <h3 style="font-size: 14px; margin-bottom: 10px; color: var(--text-secondary);">🟨🟥 Cartões por Jogador</h3>
             <div id="playerCardList"></div>
         </div>
     </div>
@@ -367,8 +397,23 @@
         let teamsData = [];
         let scoresData = {};
         let cardsData = {};
+        let cardsRaw = [];       // array original de cartões (para cálculo de totais por time)
         let championsData = [];
         let CRITERIA = ['assiduidade', 'performance', 'seguranca'];
+        let CARD_TYPES = ['yellow', 'red'];   // critérios de cartão
+
+        // ================= PERMISSÕES =================
+        // Cargos que dão permissão de edição (basta conter o termo)
+        const EDITOR_ROLES = ['supervisor', 'master', 'diretoria', 'diretor', 'admin'];
+
+        // E-mails autorizados a editar independente do cargo
+        const EDITOR_EMAILS = [
+            'gabrielmonteiro@pdicde.com',
+            'daniellearaujo@pdicde.com',
+            'kilzekrauss@pdicde.com',
+            'marcialevi@pdicde.com',
+            'rodrigofreire@pdicde.com'
+        ];
 
         let modalState = { teamId: null, round: null, scores: { assiduidade: 0, performance: 0, seguranca: 0 } };
 
@@ -412,7 +457,12 @@
 
             currentUser = profile;
             const role = (profile.role || '').toLowerCase();
-            isSupervisor = (role === 'supervisor' || role === 'master' || role.includes('diretor'));
+            const email = (user.email || profile.email || '').toLowerCase();
+
+            const isEditorByRole = EDITOR_ROLES.some(r => role.includes(r));
+            const isEditorByEmail = EDITOR_EMAILS.map(e => e.toLowerCase()).includes(email);
+
+            isSupervisor = isEditorByRole || isEditorByEmail;
 
             document.getElementById('login-view').classList.add('hidden');
             document.getElementById('app').classList.remove('hidden');
@@ -453,7 +503,7 @@
         }
 
         async function loadEditionData(editionId) {
-            scoresData = {}; cardsData = {}; teamsData = [];
+            scoresData = {}; cardsData = {}; cardsRaw = []; teamsData = [];
 
             const { data: teams } = await db.from('brasileirao_teams').select('*').eq('edition_id', editionId).order('name');
             teamsData = teams || [];
@@ -462,7 +512,8 @@
             (scores || []).forEach(s => { scoresData[`${s.team_id}-${s.round}-${s.criterion}`] = s.value; });
 
             const { data: cards } = await db.from('brasileirao_cards').select('*').eq('edition_id', editionId);
-            (cards || []).forEach(c => { cardsData[`${c.team_id}-${c.round}-${c.player}-${c.criterion}`] = c.count; });
+            cardsRaw = cards || [];
+            cardsRaw.forEach(c => { cardsData[`${c.team_id}-${c.round}-${c.player}-${c.criterion}`] = c.count; });
 
             // Altera o título se for Copa
             document.getElementById('app-title').textContent = currentEdition.format === 'knockout' ? 'Copa CDE' : 'Brasileirão CDE';
@@ -478,6 +529,18 @@
             await loadEditionData(id);
         }
 
+        // ================= CARTÕES =================
+        // Retorna { yellow, red } de um time (somatório de todos os jogadores/rodadas)
+        function getTeamCards(teamId) {
+            let yellow = 0, red = 0;
+            cardsRaw.forEach(c => {
+                if (c.team_id !== teamId) return;
+                if (c.criterion === 'yellow') yellow += (c.count || 0);
+                else if (c.criterion === 'red') red += (c.count || 0);
+            });
+            return { yellow, red };
+        }
+
         // ================= RENDERIZAÇÃO =================
         function renderTable() {
             if (!currentEdition) return;
@@ -489,13 +552,26 @@
             headHtml += '</tr>';
             document.getElementById('tableHead').innerHTML = headHtml;
 
+            // Pré-calcula cartões por time (evita recalcular no sort)
+            const teamCards = {};
+            teamsData.forEach(t => { teamCards[t.id] = getTeamCards(t.id); });
+
             const ranking = teamsData.map(t => {
                 let total = 0;
                 for (let r = 1; r <= rounds; r++) {
                     CRITERIA.forEach(c => { total += (scoresData[`${t.id}-${r}-${c}`] || 0); });
                 }
                 return { ...t, total };
-            }).sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+            }).sort((a, b) => {
+                // 1) Mais pontos
+                if (b.total !== a.total) return b.total - a.total;
+                // 2) Menos cartões vermelhos
+                if (teamCards[a.id].red !== teamCards[b.id].red) return teamCards[a.id].red - teamCards[b.id].red;
+                // 3) Menos cartões amarelos
+                if (teamCards[a.id].yellow !== teamCards[b.id].yellow) return teamCards[a.id].yellow - teamCards[b.id].yellow;
+                // 4) Alfabético
+                return a.name.localeCompare(b.name);
+            });
 
             let bodyHtml = '';
             ranking.forEach((team, index) => {
@@ -572,7 +648,7 @@
 
         // ================= EDIÇÃO DE PONTOS =================
         function openScoreModal(teamId, round) {
-            if (!isSupervisor) return showToast('🔒 Apenas supervisores podem editar.');
+            if (!isSupervisor) return showToast('🔒 Apenas editores autorizados podem editar.');
             
             const team = teamsData.find(t => t.id === teamId);
             modalState = { teamId, round, scores: {} };
@@ -592,19 +668,31 @@
 
         function renderCardsModal(team, round) {
             let html = '';
+            // Linha de cabeçalho
+            html += `<div class="player-card-row header-row">
+                <span>Jogador</span>
+                <span style="text-align:center;">🟨 Amarelos</span>
+                <span style="text-align:center;">🟥 Vermelhos</span>
+            </div>`;
+
             let players = team.players || [];
             players.forEach(p => {
+                const yellow = cardsData[`${team.id}-${round}-${p}-yellow`] || 0;
+                const red = cardsData[`${team.id}-${round}-${p}-red`] || 0;
+
                 html += `<div class="player-card-row">
-                    <span class="pname">${p}</span>`;
-                CRITERIA.forEach(c => {
-                    let count = cardsData[`${team.id}-${round}-${p}-${c}`] || 0;
-                    html += `<div class="card-ctrl">
-                        <button onclick="updateCard('${p}', '${c}', -1)">−</button>
-                        <span class="card-count">${count}</span>
-                        <button onclick="updateCard('${p}', '${c}', 1)">+</button>
-                    </div>`;
-                });
-                html += `</div>`;
+                    <span class="pname">${p}</span>
+                    <div class="card-ctrl">
+                        <button onclick="updateCard('${p.replace(/'/g, "\\'")}', 'yellow', -1)">−</button>
+                        <span class="card-count">${yellow}</span>
+                        <button onclick="updateCard('${p.replace(/'/g, "\\'")}', 'yellow', 1)">+</button>
+                    </div>
+                    <div class="card-ctrl">
+                        <button onclick="updateCard('${p.replace(/'/g, "\\'")}', 'red', -1)">−</button>
+                        <span class="card-count">${red}</span>
+                        <button onclick="updateCard('${p.replace(/'/g, "\\'")}', 'red', 1)">+</button>
+                    </div>
+                </div>`;
             });
             document.getElementById('playerCardList').innerHTML = html;
         }
@@ -624,14 +712,26 @@
         }
 
         async function updateCard(player, crit, delta) {
+            // crit é 'yellow' ou 'red'
             let key = `${modalState.teamId}-${modalState.round}-${player}-${crit}`;
             let cur = cardsData[key] || 0;
             let newVal = cur + delta;
             if (newVal < 0 || newVal > 3) return;
 
             cardsData[key] = newVal;
+
+            // Atualiza cardsRaw para o cálculo de desempate
+            const idx = cardsRaw.findIndex(c => c.team_id === modalState.teamId && c.round === modalState.round && c.player === player && c.criterion === crit);
+            if (idx >= 0) {
+                if (newVal === 0) cardsRaw.splice(idx, 1);
+                else cardsRaw[idx].count = newVal;
+            } else if (newVal > 0) {
+                cardsRaw.push({ team_id: modalState.teamId, round: modalState.round, player: player, criterion: crit, count: newVal });
+            }
+
             const team = teamsData.find(t => t.id === modalState.teamId);
             renderCardsModal(team, modalState.round);
+            renderTable();  // atualiza classificação em tempo real
 
             const payload = { edition_id: currentEdition.id, team_id: modalState.teamId, round: modalState.round, player: player, criterion: crit, count: newVal };
             await db.from('brasileirao_cards').upsert(payload, { onConflict: 'edition_id,team_id,round,player,criterion' });
@@ -650,11 +750,9 @@
 
             if (!name || !rounds) return showToast('Preencha todos os campos.');
 
-            // 1. Cria a nova edição
             const { data: newEd, error } = await db.from('brasileirao_editions').insert([{ name, rounds, format }]).select().single();
             if (error) return showToast('Erro: ' + error.message);
 
-            // 2. Copia os times se a caixa estiver marcada e existir uma edição atual
             if (copyTeams && currentEdition && teamsData.length > 0) {
                 const teamsToCopy = teamsData.map(t => ({
                     edition_id: newEd.id,
