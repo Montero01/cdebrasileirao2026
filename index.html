@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Brasileirão CDE</title>
+    <meta name="application-version" content="20261210-cartoes">
 
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
 
@@ -163,6 +164,14 @@
         .card-ctrl button { width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--border-color); background: var(--bg-secondary); color: var(--text-primary); cursor: pointer; }
         .card-ctrl .card-count { font-weight: bold; color: var(--gold-light); min-width: 20px; text-align: center; }
 
+        button:disabled { opacity:.55; cursor:wait; }
+        .data-status { padding:8px 20px; font-size:13px; color:var(--text-secondary); }
+        .save-status { min-height:22px; margin-top:12px; color:var(--green); overflow-wrap:anywhere; }
+        .data-status.is-error,.save-status.is-error { color:var(--red); }
+        .previous-cards { margin-top:12px; padding:10px; border:1px solid var(--border-color); border-radius:var(--radius-sm); }
+        .previous-cards summary { cursor:pointer; }
+        .previous-cards p { padding-top:6px; font-size:13px; overflow-wrap:anywhere; }
+
         .toast { position: fixed; bottom: 30px; left: 50%; transform: translateX(-50%); background: var(--bg-secondary); border: 1px solid var(--gold-dark); color: var(--text-primary); padding: 12px 28px; border-radius: var(--radius); box-shadow: var(--shadow); font-size: 14px; z-index: 9999; opacity: 0; transition: 0.3s; pointer-events: none; }
         .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
@@ -198,6 +207,7 @@
             </div>
             <div class="header-right">
                 <select id="editionSelector" onchange="changeEdition()"></select>
+                <button class="btn-gold" id="btnRefreshData" type="button" onclick="loadAllData()">Atualizar</button>
                 <button class="btn-gold hidden" id="btnNewEdition" onclick="openEditionModal()">+ Nova Competição</button>
                 
                 <div class="tabs">
@@ -212,6 +222,7 @@
                 <button class="btn-outline" onclick="handleLogout()">Sair</button>
             </div>
         </header>
+        <p id="dataStatus" class="data-status" role="status" aria-live="polite"></p>
 
         <main>
             <section id="tab-table" class="tab-content active">
@@ -300,6 +311,7 @@
             </div>
             <h3 style="font-size: 14px; margin-bottom: 10px; color: var(--text-secondary);">🟨🟥 Cartões por Jogador</h3>
             <div id="playerCardList"></div>
+            <p id="scoreSaveStatus" class="save-status" role="status" aria-live="polite"></p>
         </div>
     </div>
 
@@ -397,6 +409,7 @@
         let teamsData = [];
         let scoresData = {};
         let cardsData = {};
+        let scoreWritePending = false, editionLoading = false, allDataLoading = false, editionLoadVersion = 0, editionDataFresh = false;
         let cardsRaw = [];       // array original de cartões (para cálculo de totais por time)
         let championsData = [];
         let CRITERIA = ['assiduidade', 'performance', 'seguranca'];
@@ -482,52 +495,130 @@
         }
 
         // ================= DADOS =================
-        async function loadAllData() {
-            const { data: editions } = await db.from('brasileirao_editions').select('*').order('created_at', { ascending: false });
-            editionsList = editions || [];
-            
-            const sel = document.getElementById('editionSelector');
-            sel.innerHTML = editionsList.map(e => `<option value="${e.id}">${e.name}</option>`).join('');
-            
-            if (editionsList.length > 0) {
-                currentEdition = editionsList[0];
-                sel.value = currentEdition.id;
-                await loadEditionData(currentEdition.id);
-            } else {
-                document.getElementById('tableBody').innerHTML = '<tr><td colspan="10" style="text-align:center;padding:20px;">Nenhuma edição encontrada. Crie uma nova.</td></tr>';
-            }
+        function checked(result) {
+            if (result.error) throw result.error;
+            return result.data;
+        }
 
-            const { data: champions } = await db.from('brasileirao_champions').select('*').order('year', { ascending: false });
-            championsData = champions || [];
-            renderHall();
+        function setDataStatus(message, error = false) {
+            const status = document.getElementById('dataStatus');
+            status.textContent = message;
+            status.classList.toggle('is-error', error);
+        }
+
+        function setSaveStatus(message, error = false) {
+            const status = document.getElementById('scoreSaveStatus');
+            status.textContent = message;
+            status.classList.toggle('is-error', error);
+        }
+
+        function updateEditorControls() {
+            document.querySelectorAll('#scoreModal button').forEach(button => {
+                button.disabled = scoreWritePending || editionLoading || allDataLoading || !editionDataFresh;
+            });
+            document.getElementById('editionSelector').disabled = scoreWritePending || editionLoading || allDataLoading;
+            document.getElementById('btnRefreshData').disabled = scoreWritePending || editionLoading || allDataLoading;
+        }
+
+        async function editionRows(table, editionId, order) {
+            const rows = [];
+            for (let from = 0; ; from += 500) {
+                let query = db.from(table).select('*').eq('edition_id', editionId);
+                for (const column of order) query = query.order(column);
+                const part = checked(await query.range(from, from + 499));
+                if (!Array.isArray(part)) throw Error('Resposta de dados inválida.');
+                rows.push(...part);
+                if (part.length < 500) return rows;
+                if (from >= 99500) throw Error('A edição excedeu o limite de consulta.');
+            }
+        }
+
+        async function loadAllData(preferredEditionId = currentEdition?.id) {
+            if (scoreWritePending || allDataLoading) return;
+            allDataLoading = true; updateEditorControls();
+            setDataStatus('Carregando as competições…');
+            try {
+                const [editions, champions] = await Promise.all([
+                    db.from('brasileirao_editions').select('*').order('created_at', { ascending: false }),
+                    db.from('brasileirao_champions').select('*').order('year', { ascending: false })
+                ]);
+                const nextEditions = checked(editions);
+                const nextChampions = checked(champions);
+                editionsList = nextEditions || [];
+                championsData = nextChampions || [];
+                const selector = document.getElementById('editionSelector');
+                selector.replaceChildren();
+                for (const edition of editionsList) {
+                    const option = document.createElement('option');
+                    option.value = edition.id;
+                    option.textContent = edition.name;
+                    selector.append(option);
+                }
+                if (editionsList.length) {
+                    const selected = editionsList.find(edition => edition.id === preferredEditionId) || editionsList[0];
+                    selector.value = selected.id;
+                    await loadEditionData(selected.id);
+                } else {
+                    currentEdition = null; editionDataFresh = false; updateEditorControls();
+                    teamsData = []; scoresData = {}; cardsData = {}; cardsRaw = [];
+                    document.getElementById('tableBody').innerHTML = '<tr><td colspan="10">Nenhuma edição encontrada.</td></tr>';
+                    renderLineup(); renderManage();
+                }
+                renderHall();
+            } catch (error) {
+                editionDataFresh = false; updateEditorControls();
+                setDataStatus('Não foi possível carregar as competições. Tente atualizar novamente. ' + (error.message || ''), true);
+            } finally {
+                allDataLoading = false; updateEditorControls();
+            }
         }
 
         async function loadEditionData(editionId) {
-            scoresData = {}; cardsData = {}; cardsRaw = []; teamsData = [];
-
-            const { data: teams } = await db.from('brasileirao_teams').select('*').eq('edition_id', editionId).order('name');
-            teamsData = teams || [];
-
-            const { data: scores } = await db.from('brasileirao_scores').select('*').eq('edition_id', editionId);
-            (scores || []).forEach(s => { scoresData[`${s.team_id}-${s.round}-${s.criterion}`] = s.value; });
-
-            const { data: cards } = await db.from('brasileirao_cards').select('*').eq('edition_id', editionId);
-            cardsRaw = cards || [];
-            cardsRaw.forEach(c => { cardsData[`${c.team_id}-${c.round}-${c.player}-${c.criterion}`] = c.count; });
-
-            // Altera o título se for Copa
-            document.getElementById('app-title').textContent = currentEdition.format === 'knockout' ? 'Copa CDE' : 'Brasileirão CDE';
-
-            renderTable();
-            renderLineup();
-            if (isSupervisor) renderManage();
+            if (scoreWritePending) return false;
+            const edition = editionsList.find(item => item.id === editionId);
+            if (!edition) return false;
+            const version = ++editionLoadVersion;
+            editionLoading = true;
+            updateEditorControls();
+            setDataStatus('Carregando os registros da edição…');
+            try {
+                const [teams, scores, cards] = await Promise.all([
+                    editionRows('brasileirao_teams', editionId, ['name', 'id']),
+                    editionRows('brasileirao_scores', editionId, ['team_id', 'round', 'criterion']),
+                    editionRows('brasileirao_cards', editionId, ['team_id', 'round', 'player', 'criterion'])
+                ]);
+                if (version !== editionLoadVersion) return false;
+                const nextScores = {}, nextCards = {};
+                for (const score of scores) nextScores[`${score.team_id}-${score.round}-${score.criterion}`] = score.value;
+                for (const card of cards) nextCards[`${card.team_id}-${card.round}-${card.player}-${card.criterion}`] = card.count;
+                currentEdition = edition; editionDataFresh = true;
+                teamsData = teams; scoresData = nextScores; cardsData = nextCards; cardsRaw = cards;
+                document.getElementById('editionSelector').value = editionId;
+                document.getElementById('app-title').textContent = edition.format === 'knockout' ? 'Copa CDE' : 'Brasileirão CDE';
+                document.getElementById('scoreModal').classList.remove('open');
+                renderTable(); renderLineup();
+                if (isSupervisor) renderManage();
+                setDataStatus('Dados atualizados.');
+                return true;
+            } catch (error) {
+                if (version !== editionLoadVersion) return false;
+                editionDataFresh = false;
+                document.getElementById('editionSelector').value = currentEdition?.id || '';
+                setDataStatus('Não foi possível atualizar os registros. Os dados anteriores foram mantidos. Atualize novamente para continuar preenchendo. ' + (error.message || ''), true);
+                return false;
+            } finally {
+                if (version === editionLoadVersion) {
+                    editionLoading = false;
+                    updateEditorControls();
+                }
+            }
         }
 
         async function changeEdition() {
-            const id = document.getElementById('editionSelector').value;
-            currentEdition = editionsList.find(e => e.id === id);
-            await loadEditionData(id);
+            if (scoreWritePending) return;
+            await loadEditionData(document.getElementById('editionSelector').value);
         }
+
 
         // ================= CARTÕES =================
         // Retorna { yellow, red } de um time (somatório de todos os jogadores/rodadas)
@@ -649,8 +740,13 @@
         // ================= EDIÇÃO DE PONTOS =================
         function openScoreModal(teamId, round) {
             if (!isSupervisor) return showToast('🔒 Apenas editores autorizados podem editar.');
+            if (scoreWritePending || editionLoading || allDataLoading) return;
+            if (!editionDataFresh) return showToast('Atualize os dados antes de continuar preenchendo.');
+            if (!currentEdition || !Number.isInteger(round) || round < 1 || round > currentEdition.rounds) return;
             
             const team = teamsData.find(t => t.id === teamId);
+            if (!team) return;
+            setSaveStatus('');
             modalState = { teamId, round, scores: {} };
 
             const roundLabel = currentEdition.format === 'knockout' ? 'Fase' : 'Rodada';
@@ -666,76 +762,109 @@
             document.getElementById('scoreModal').classList.add('open');
         }
 
+        function cardNode(tag, className, text) {
+            const node = document.createElement(tag);
+            if (className) node.className = className;
+            if (text !== undefined) node.textContent = text;
+            return node;
+        }
+
         function renderCardsModal(team, round) {
-            let html = '';
-            // Linha de cabeçalho
-            html += `<div class="player-card-row header-row">
-                <span>Jogador</span>
-                <span style="text-align:center;">🟨 Amarelos</span>
-                <span style="text-align:center;">🟥 Vermelhos</span>
-            </div>`;
-
-            let players = team.players || [];
-            players.forEach(p => {
-                const yellow = cardsData[`${team.id}-${round}-${p}-yellow`] || 0;
-                const red = cardsData[`${team.id}-${round}-${p}-red`] || 0;
-
-                html += `<div class="player-card-row">
-                    <span class="pname">${p}</span>
-                    <div class="card-ctrl">
-                        <button onclick="updateCard('${p.replace(/'/g, "\\'")}', 'yellow', -1)">−</button>
-                        <span class="card-count">${yellow}</span>
-                        <button onclick="updateCard('${p.replace(/'/g, "\\'")}', 'yellow', 1)">+</button>
-                    </div>
-                    <div class="card-ctrl">
-                        <button onclick="updateCard('${p.replace(/'/g, "\\'")}', 'red', -1)">−</button>
-                        <span class="card-count">${red}</span>
-                        <button onclick="updateCard('${p.replace(/'/g, "\\'")}', 'red', 1)">+</button>
-                    </div>
-                </div>`;
-            });
-            document.getElementById('playerCardList').innerHTML = html;
-        }
-
-        async function updateScore(crit, delta) {
-            let newVal = modalState.scores[crit] + delta;
-            if (newVal < 0 || newVal > 3) return;
-            
-            modalState.scores[crit] = newVal;
-            document.getElementById(`score${crit.charAt(0).toUpperCase() + crit.slice(1)}`).textContent = newVal;
-
-            const payload = { edition_id: currentEdition.id, team_id: modalState.teamId, round: modalState.round, criterion: crit, value: newVal };
-            scoresData[`${modalState.teamId}-${modalState.round}-${crit}`] = newVal;
-            renderTable();
-
-            await db.from('brasileirao_scores').upsert(payload, { onConflict: 'edition_id,team_id,round,criterion' });
-        }
-
-        async function updateCard(player, crit, delta) {
-            // crit é 'yellow' ou 'red'
-            let key = `${modalState.teamId}-${modalState.round}-${player}-${crit}`;
-            let cur = cardsData[key] || 0;
-            let newVal = cur + delta;
-            if (newVal < 0 || newVal > 3) return;
-
-            cardsData[key] = newVal;
-
-            // Atualiza cardsRaw para o cálculo de desempate
-            const idx = cardsRaw.findIndex(c => c.team_id === modalState.teamId && c.round === modalState.round && c.player === player && c.criterion === crit);
-            if (idx >= 0) {
-                if (newVal === 0) cardsRaw.splice(idx, 1);
-                else cardsRaw[idx].count = newVal;
-            } else if (newVal > 0) {
-                cardsRaw.push({ team_id: modalState.teamId, round: modalState.round, player: player, criterion: crit, count: newVal });
+            const list = document.getElementById('playerCardList');
+            list.replaceChildren();
+            const header = cardNode('div', 'player-card-row header-row');
+            for (const label of ['Jogador', '🟨 Amarelos', '🟥 Vermelhos']) header.append(cardNode('span', '', label));
+            list.append(header);
+            for (const player of team.players || []) {
+                const row = cardNode('div', 'player-card-row');
+                row.append(cardNode('span', 'pname', player));
+                for (const criterion of CARD_TYPES) {
+                    const control = cardNode('div', 'card-ctrl');
+                    const count = cardsData[`${team.id}-${round}-${player}-${criterion}`] || 0;
+                    for (const delta of [-1, 1]) {
+                        const button = cardNode('button', '', delta < 0 ? '−' : '+');
+                        button.type = 'button';
+                        button.dataset.player = player;
+                        button.dataset.cardType = criterion;
+                        button.dataset.delta = String(delta);
+                        button.setAttribute('aria-label', `${delta < 0 ? 'Retirar' : 'Adicionar'} cartão ${criterion === 'yellow' ? 'amarelo' : 'vermelho'} de ${player}`);
+                        button.disabled = scoreWritePending || editionLoading || allDataLoading || !editionDataFresh;
+                        button.addEventListener('click', () => updateCard(player, criterion, delta));
+                        control.append(button);
+                        if (delta < 0) control.append(cardNode('span', 'card-count', count));
+                    }
+                    row.append(control);
+                }
+                list.append(row);
             }
-
-            const team = teamsData.find(t => t.id === modalState.teamId);
-            renderCardsModal(team, modalState.round);
-            renderTable();  // atualiza classificação em tempo real
-
-            const payload = { edition_id: currentEdition.id, team_id: modalState.teamId, round: modalState.round, player: player, criterion: crit, count: newVal };
-            await db.from('brasileirao_cards').upsert(payload, { onConflict: 'edition_id,team_id,round,player,criterion' });
+            const previous = cardsRaw.filter(card => card.team_id === team.id && card.round === round && card.count > 0 &&
+                (!CARD_TYPES.includes(card.criterion) || !(team.players || []).includes(card.player)));
+            if (previous.length) {
+                const history = cardNode('details', 'previous-cards');
+                history.append(cardNode('summary', '', 'Registros anteriores preservados'));
+                const names = {assiduidade:'Assiduidade',performance:'Performance',seguranca:'Segurança',yellow:'Amarelo',red:'Vermelho'};
+                for (const card of previous) history.append(cardNode('p', '', `${card.player} · ${names[card.criterion] || card.criterion}: ${card.count}`));
+                list.append(history);
+            }
         }
+
+        function editableRound() {
+            const team = teamsData.find(item => item.id === modalState.teamId);
+            return isSupervisor && !editionLoading && !allDataLoading && editionDataFresh && currentEdition && team && Number.isInteger(modalState.round) &&
+                modalState.round >= 1 && modalState.round <= currentEdition.rounds ? team : null;
+        }
+
+        async function updateScore(criterion, delta) {
+            const team = editableRound();
+            if (scoreWritePending || !team || !CRITERIA.includes(criterion) || ![-1,1].includes(delta)) return;
+            const next = (modalState.scores[criterion] || 0) + delta;
+            if (next < 0 || next > 3) return;
+            const editionId = currentEdition.id, round = modalState.round;
+            const payload = {edition_id:editionId,team_id:team.id,round,criterion,value:next};
+            scoreWritePending = true; updateEditorControls(); setSaveStatus('Salvando pontuação…');
+            try {
+                const saved = checked(await db.from('brasileirao_scores').upsert(payload, {onConflict:'edition_id,team_id,round,criterion'}).select('*').single());
+                if (!saved || saved.value !== next || saved.edition_id !== editionId || saved.team_id !== team.id || saved.round !== round || saved.criterion !== criterion) throw Error('A gravação não foi confirmada. Atualize os dados antes de tentar novamente.');
+                if (currentEdition?.id !== editionId) return;
+                scoresData[`${team.id}-${round}-${criterion}`] = saved.value;
+                if (modalState.teamId === team.id && modalState.round === round) {
+                    modalState.scores[criterion] = saved.value;
+                    document.getElementById(`score${criterion.charAt(0).toUpperCase()+criterion.slice(1)}`).textContent = saved.value;
+                }
+                renderTable(); setSaveStatus('Pontuação salva.');
+            } catch (error) {
+                setSaveStatus('Pontuação não confirmada. ' + (error.message || 'Tente novamente.'), true);
+            } finally {
+                scoreWritePending = false; updateEditorControls();
+            }
+        }
+
+        async function updateCard(player, criterion, delta) {
+            const team = editableRound();
+            if (scoreWritePending || !team || !CARD_TYPES.includes(criterion) || ![-1,1].includes(delta) || !(team.players || []).includes(player)) return;
+            const editionId = currentEdition.id, round = modalState.round;
+            const key = `${team.id}-${round}-${player}-${criterion}`;
+            const next = (cardsData[key] || 0) + delta;
+            if (next < 0 || next > 3) return;
+            const payload = {edition_id:editionId,team_id:team.id,round,player,criterion,count:next};
+            scoreWritePending = true; updateEditorControls(); setSaveStatus('Salvando cartão…');
+            try {
+                const saved = checked(await db.from('brasileirao_cards').upsert(payload, {onConflict:'edition_id,team_id,round,player,criterion'}).select('*').single());
+                if (!saved || saved.count !== next || saved.edition_id !== editionId || saved.team_id !== team.id || saved.round !== round || saved.player !== player || saved.criterion !== criterion) throw Error('A gravação não foi confirmada. Atualize os dados antes de tentar novamente.');
+                if (currentEdition?.id !== editionId) return;
+                cardsData[key] = saved.count;
+                const index = cardsRaw.findIndex(card => card.team_id === team.id && card.round === round && card.player === player && card.criterion === criterion);
+                if (index >= 0) cardsRaw[index] = saved;
+                else cardsRaw.push(saved);
+                if (modalState.teamId === team.id && modalState.round === round) renderCardsModal(team, round);
+                renderTable(); setSaveStatus('Cartão salvo.');
+            } catch (error) {
+                setSaveStatus('Cartão não confirmado. ' + (error.message || 'Tente novamente.'), true);
+            } finally {
+                scoreWritePending = false; updateEditorControls();
+            }
+        }
+
 
         // ================= CRIAÇÃO E SALVAMENTO =================
         function openEditionModal() { 
@@ -766,7 +895,7 @@
             showToast('Competição criada!');
             closeModal('editionModal');
             document.getElementById('newEditionName').value = '';
-            await loadAllData(); 
+            await loadAllData(newEd.id); 
         }
 
         function openTeamModal(teamId = null) {
@@ -822,7 +951,7 @@
         }
 
         // ================= UTILS =================
-        function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+        function closeModal(id) { if (id === 'scoreModal' && scoreWritePending) return; document.getElementById(id).classList.remove('open'); }
         function showToast(msg) {
             const el = document.getElementById('toast');
             el.textContent = msg;
@@ -843,3 +972,4 @@
     </script>
 </body>
 </html>
+
