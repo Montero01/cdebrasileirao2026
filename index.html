@@ -166,7 +166,7 @@
 
         button:disabled { opacity:.55; cursor:wait; }
         .data-status { padding:8px 20px; font-size:13px; color:var(--text-secondary); }
-        .save-status { min-height:22px; margin-top:12px; color:var(--green); overflow-wrap:anywhere; }
+        .save-status { position:sticky; bottom:0; background:var(--bg-secondary); padding:6px; min-height:22px; margin-top:12px; color:var(--green); overflow-wrap:anywhere; }
         .data-status.is-error,.save-status.is-error { color:var(--red); }
         .previous-cards { margin-top:12px; padding:10px; border:1px solid var(--border-color); border-radius:var(--radius-sm); }
         .previous-cards summary { cursor:pointer; }
@@ -622,10 +622,10 @@
 
         // ================= CARTÕES =================
         // Retorna { yellow, red } de um time (somatório de todos os jogadores/rodadas)
-        function getTeamCards(teamId) {
+        function getTeamCards(teamId, round) {
             let yellow = 0, red = 0;
             cardsRaw.forEach(c => {
-                if (c.team_id !== teamId) return;
+                if (c.team_id !== teamId || (round !== undefined && c.round !== round)) return;
                 if (c.criterion === 'yellow') yellow += (c.count || 0);
                 else if (c.criterion === 'red') red += (c.count || 0);
             });
@@ -679,9 +679,11 @@
                     CRITERIA.forEach(c => pts += (scoresData[`${team.id}-${r}-${c}`] || 0));
                     let cls = `score-${pts}` + (!isSupervisor ? ' read-only' : '');
 
+                    const {yellow, red} = getTeamCards(team.id, r);
+                    const badges = [yellow && '🟨' + yellow, red && '🟥' + red].filter(Boolean).join(' ');
                     bodyHtml += `<td>
                         <div class="score-cell ${cls}" onclick="openScoreModal('${team.id}', ${r})">
-                            ${pts}
+                            ${pts}${badges ? `<small style="display:block">${badges}</small>` : ''}
                         </div>
                     </td>`;
                 }
@@ -845,11 +847,21 @@
             const editionId = currentEdition.id, round = modalState.round;
             const key = `${team.id}-${round}-${player}-${criterion}`;
             const next = (cardsData[key] || 0) + delta;
-            if (next < 0 || next > 3) return;
-            const payload = {edition_id:editionId,team_id:team.id,round,player,criterion,count:next};
+            if (next < 0 || next > 3) return setSaveStatus('São permitidos de 0 a 3 cartões por cor, jogador e rodada.', true);
+            const identity = {edition_id:editionId,team_id:team.id,round,player,criterion};
             scoreWritePending = true; updateEditorControls(); setSaveStatus('Salvando cartão…');
             try {
-                const saved = checked(await db.from('brasileirao_cards').upsert(payload, {onConflict:'edition_id,team_id,round,player,criterion'}).select('*').single());
+                // Evita sobrescrever um lançamento feito em outra sessão.
+                const table = db.from('brasileirao_cards');
+                const previous = cardsData[key];
+                const write = previous === undefined
+                    ? table.insert({...identity, count:next})
+                    : table.update({count:next, updated_at:new Date().toISOString()}).match({...identity, count:previous});
+                const result = await write.select('*');
+                if (result.error?.code === '23505' || (!result.error && result.data?.length === 0)) {
+                    throw Error('A contagem mudou. Feche a janela, atualize os dados e confira antes de lançar novamente.');
+                }
+                const [saved] = checked(result);
                 if (!saved || saved.count !== next || saved.edition_id !== editionId || saved.team_id !== team.id || saved.round !== round || saved.player !== player || saved.criterion !== criterion) throw Error('A gravação não foi confirmada. Atualize os dados antes de tentar novamente.');
                 if (currentEdition?.id !== editionId) return;
                 cardsData[key] = saved.count;
@@ -857,7 +869,7 @@
                 if (index >= 0) cardsRaw[index] = saved;
                 else cardsRaw.push(saved);
                 if (modalState.teamId === team.id && modalState.round === round) renderCardsModal(team, round);
-                renderTable(); setSaveStatus('Cartão salvo.');
+                renderTable(); setSaveStatus(`Cartão salvo. ${player} · ${criterion === 'yellow' ? 'Amarelos' : 'Vermelhos'} · ${next}`);
             } catch (error) {
                 setSaveStatus('Cartão não confirmado. ' + (error.message || 'Tente novamente.'), true);
             } finally {
